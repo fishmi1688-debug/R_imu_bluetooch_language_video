@@ -1,4 +1,4 @@
-#!/usr/bin/env python3    sudo python3 bluetooth_receiver.py AC:86:D1:54:A4:A9 5
+#!/usr/bin/env python3
 """
 经典蓝牙 (RFCOMM) IMU+音频 数据接收器 - PC端
 使用经典蓝牙接收来自Android设备的原始IMU数据（加速度计+陀螺仪）和麦克风音频
@@ -6,9 +6,8 @@
 - IMU: IMU,ax,ay,az,gx,gy,gz
 - Audio: AUD,<base64 PCM>
 - Audio config: AUDCFG,sampleRate,channels,sampleWidthBytes
+- Image: IMG,<base64 JPEG>
 """
-
-MODEL_PATH = "model/vosk-model-small-cn-0.22"
 
 import sys
 import os
@@ -17,32 +16,50 @@ import base64
 import socket
 import time
 import wave
+import argparse
 import json
 import queue
 import threading
+from array import array
 from datetime import datetime
+
+from Language.language_processor import resolve_default_model_path
+
+try:
+    import cv2
+    import numpy as np
+    CV_AVAILABLE = True
+except Exception:
+    cv2 = None
+    np = None
+    CV_AVAILABLE = False
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    PIL_AVAILABLE = True
+except ImportError:
+    Image = None
+    ImageDraw = None
+    ImageFont = None
+    PIL_AVAILABLE = False
 
 # 自定义 UUID (必须与Android端一致)
 CUSTOM_UUID = "96f66030-50c9-11ee-be56-0242ac120002"
-
-def resolve_model_path():
-    env_path = os.environ.get("VOSK_MODEL_PATH")
-    if env_path and os.path.isdir(env_path):
-        return env_path
-    candidates = [MODEL_PATH]
-    if MODEL_PATH and not os.path.isabs(MODEL_PATH):
-        candidates.append(os.path.join(os.path.dirname(__file__), MODEL_PATH))
-        candidates.append(os.path.join(os.getcwd(), MODEL_PATH))
-    for path in candidates:
-        if path and os.path.isdir(path):
-            return path
-    return None
+FONT_PATHS = [
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/arphic/uming.ttc",
+    "/usr/share/fonts/truetype/arphic/ukai.ttc",
+]
 
 def map_command(text, last_sent):
     text_nospace = text.replace(" ", "")
-    if text_nospace == "增加":
+    if text_nospace == "助力增加":
         value = "1"
-    elif text_nospace == "减小":
+    elif text_nospace == "助力减小":
         value = "2"
     else:
         return False, None, last_sent
@@ -51,7 +68,7 @@ def map_command(text, last_sent):
     return False, None, last_sent
 
 class BluetoothClassicReceiver:
-    def __init__(self, save_to_file=True, model_path=None):
+    def __init__(self, save_to_file=True, enable_analysis=None, model_path=None, display=None):
         self.save_to_file = save_to_file
         self.csv_file = None
         self.csv_writer = None
@@ -68,10 +85,17 @@ class BluetoothClassicReceiver:
         self.audio_channels = 1
         self.audio_sample_width = 2
         self.first_audio_received = False
-        self.model_path = model_path or resolve_model_path()
-        self.enable_analysis = self.model_path is not None
+        self.model_path = model_path or resolve_default_model_path()
+        if enable_analysis is None:
+            self.enable_analysis = self.model_path is not None
+        else:
+            self.enable_analysis = enable_analysis
         self.audio_analyzer = None
+        self.display = display
+        self.stop_requested = False
         self.last_sent = ""
+        self.image_dir = None
+        self.image_count = 0
         
         if self.save_to_file:
             if not os.path.exists('imu_data'):
@@ -79,8 +103,10 @@ class BluetoothClassicReceiver:
             timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
             self.csv_filename = f'imu_data/bt_classic_imu_{timestamp}.csv'
             self.audio_filename = f'imu_data/bt_audio_{timestamp}.wav'
+            self.image_dir = f'imu_data/bt_images_{timestamp}'
             print(f"数据将保存到: {self.csv_filename} (收到数据后创建)")
             print(f"音频将保存到: {self.audio_filename} (收到音频后创建)")
+            print(f"Images will be saved to: {self.image_dir} (created on first frame)")
     
     def find_service_port(self, address):
         """查找服务对应的 RFCOMM 端口"""
@@ -88,6 +114,8 @@ class BluetoothClassicReceiver:
         try:
             # 尝试使用 pybluez 查找服务
             import bluetooth
+            if not hasattr(bluetooth, "find_service"):
+                raise AttributeError("bluetooth module missing find_service")
             services = bluetooth.find_service(address=address, uuid=CUSTOM_UUID)
             
             if len(services) > 0:
@@ -101,8 +129,8 @@ class BluetoothClassicReceiver:
                 print("未找到匹配的服务。")
                 print("尝试使用默认端口 1 (可能失败)...")
                 return 1
-        except ImportError:
-            print("警告: 未安装 pybluez 模块，无法自动查找端口。")
+        except (ImportError, AttributeError):
+            print("警告: pybluez 模块不可用，无法自动查找端口。")
             print("将尝试默认端口 1。如果连接失败，请安装 pybluez: pip install pybluez")
             return 1
         except Exception as e:
@@ -110,7 +138,7 @@ class BluetoothClassicReceiver:
             return 1
 
     def connect(self, address, port=None):
-        while True: # 外层循环：断线重连
+        while not self.stop_requested: # 外层循环：断线重连
             # 获取正确的端口
             current_port = port
             if current_port is None:
@@ -122,7 +150,7 @@ class BluetoothClassicReceiver:
             self.sock = None
             
             # 内层循环：单次连接尝试
-            while True:
+            while not self.stop_requested:
                 try:
                     # 优先使用原生 Socket 避免 PyBluez 占用 rfcomm 设备
                     self.sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
@@ -135,6 +163,8 @@ class BluetoothClassicReceiver:
                     # 回退尝试 PyBluez，部分环境需要
                     try:
                         import bluetooth
+                        if not hasattr(bluetooth, "BluetoothSocket"):
+                            raise AttributeError("bluetooth module missing BluetoothSocket")
                         self.sock = bluetooth.BluetoothSocket(bluetooth.RFCOMM)
                         self.sock.settimeout(5)
                         self.sock.connect((address, current_port))
@@ -171,6 +201,8 @@ class BluetoothClassicReceiver:
                 
                 print("连接已断开，准备重连...")
                 time.sleep(2)
+                if self.stop_requested:
+                    break
             
             # 如果 receive_loop 返回，说明连接断开了，外层循环会再次执行 connect
 
@@ -178,7 +210,7 @@ class BluetoothClassicReceiver:
         print("开始接收数据... (按 Ctrl+C 停止)")
         buffer = ""
         try:
-            while self.running:
+            while self.running and not self.stop_requested:
                 data = self.sock.recv(1024).decode('utf-8', errors='ignore')
                 if not data:
                     break
@@ -213,6 +245,9 @@ class BluetoothClassicReceiver:
                                 self.create_audio_file()
                         if self.save_to_file:
                             self.save_audio_data(payload)
+                    elif kind == "image":
+                        if self.save_to_file:
+                            self.save_image_data(payload)
                             
         except KeyboardInterrupt:
             print("\n用户停止")
@@ -233,6 +268,17 @@ class BluetoothClassicReceiver:
             print(f"\n已保存音频 {self.audio_bytes_received} 字节")
         if self.audio_analyzer:
             self.audio_analyzer.stop()
+        if self.image_count > 0:
+            print(f"\nSaved {self.image_count} images")
+
+    def stop(self):
+        self.stop_requested = True
+        self.running = False
+        if self.sock:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
 
     def parse_line(self, line):
         line = line.strip()
@@ -257,6 +303,15 @@ class BluetoothClassicReceiver:
                 return None
             try:
                 return ("audio", base64.b64decode(payload))
+            except Exception:
+                return None
+
+        if line.startswith("IMG,"):
+            payload = line[4:]
+            if not payload:
+                return None
+            try:
+                return ("image", base64.b64decode(payload))
             except Exception:
                 return None
 
@@ -340,7 +395,35 @@ class BluetoothClassicReceiver:
             except Exception as e:
                 print(f"写入音频失败: {e}")
 
+    def create_image_dir(self):
+        if not self.image_dir:
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            self.image_dir = os.path.join('imu_data', f'bt_images_{timestamp}')
+        try:
+            os.makedirs(self.image_dir, exist_ok=True)
+        except Exception as e:
+            print(f"Failed to create image directory: {e}")
+            self.image_dir = None
+
+    def save_image_data(self, data):
+        if not data:
+            return
+        if not self.image_dir or not os.path.isdir(self.image_dir):
+            self.create_image_dir()
+        if not self.image_dir:
+            return
+        try:
+            self.image_count += 1
+            filename = os.path.join(self.image_dir, f"frame_{self.image_count:06d}.jpg")
+            with open(filename, 'wb') as f:
+                f.write(data)
+        except Exception as e:
+            print(f"Failed to write image: {e}")
+
     def handle_audio_chunk(self, data):
+        if self.display:
+            level = self.calculate_audio_level(data)
+            self.display.update_audio_level(level)
         if self.enable_analysis:
             self.ensure_audio_analyzer()
             if self.audio_analyzer:
@@ -351,7 +434,6 @@ class BluetoothClassicReceiver:
             return
         if not self.model_path:
             print("未配置模型路径，跳过音频分析")
-            self.enable_analysis = False
             return
         self.audio_analyzer = AudioAnalyzer(
             model_path=self.model_path,
@@ -361,7 +443,6 @@ class BluetoothClassicReceiver:
         )
         if not self.audio_analyzer.start():
             self.audio_analyzer = None
-            self.enable_analysis = False
 
     def on_audio_result(self, text):
         if not text:
@@ -378,12 +459,27 @@ class BluetoothClassicReceiver:
             print(f"\n识别中: {text}")
 
     def process_recognized_text(self, text, is_final):
+        if self.display:
+            return self.display.handle_text(text, is_final=is_final)
         matched, value, new_last_sent = map_command(text, self.last_sent)
         if matched:
             self.last_sent = new_last_sent
             print(f"\n命令: {value}")
             return True
         return False
+
+    def calculate_audio_level(self, data):
+        if not data:
+            return 0
+        if self.audio_sample_width == 2:
+            samples = array('h')
+            samples.frombytes(data)
+            if not samples:
+                return 0
+            return int(max(abs(value) for value in samples))
+        if self.audio_sample_width == 1:
+            return int(max(abs(value - 128) for value in data))
+        return 0
 
     def display_data(self, data):
         current_time = time.time()
@@ -393,6 +489,128 @@ class BluetoothClassicReceiver:
                   f"Acc: {data['accelX']:.2f}, {data['accelY']:.2f}, {data['accelZ']:.2f} | "
                   f"Gyro: {data['gyroX']:.2f}, {data['gyroY']:.2f}, {data['gyroZ']:.2f}", end="")
             sys.stdout.flush()
+
+class DisplayManager:
+    def __init__(self, window_title="Command", hold_seconds=2.0):
+        self.window_title = window_title
+        self.hold_seconds = hold_seconds
+        self.state_lock = threading.Lock()
+        self.latest_partial = ""
+        self.latest_level = 0
+        self.last_command = ""
+        self.last_command_ts = 0.0
+        self.last_sent = ""
+        self.font_path = None
+        self.font_cache = {}
+        self.prepared = False
+
+    def prepare(self):
+        if self.prepared:
+            return True
+        if not CV_AVAILABLE or cv2 is None or np is None:
+            print("未安装 opencv-python 或 numpy，无法显示窗口")
+            return False
+        if PIL_AVAILABLE:
+            for path in FONT_PATHS:
+                if os.path.exists(path):
+                    self.font_path = path
+                    break
+            if self.font_path:
+                print(f"Using font: {self.font_path}")
+            else:
+                print("No CJK font found. Chinese text may show as ???")
+        else:
+            print("Pillow not installed. Chinese text may show as ???")
+        self.prepared = True
+        return True
+
+    def handle_text(self, text, is_final=False):
+        matched, value, new_last_sent = map_command(text, self.last_sent)
+        if matched:
+            self.last_sent = new_last_sent
+            with self.state_lock:
+                self.last_command = value
+                self.last_command_ts = time.time()
+                self.latest_partial = ""
+            return True
+        if text:
+            with self.state_lock:
+                self.latest_partial = text
+        return False
+
+    def update_audio_level(self, level):
+        with self.state_lock:
+            self.latest_level = level
+
+    def get_font(self, size):
+        if size not in self.font_cache:
+            self.font_cache[size] = ImageFont.truetype(self.font_path, size=size)
+        return self.font_cache[size]
+
+    def render(self, text, subtext="", width=640, height=480):
+        image = np.zeros((height, width, 3), dtype=np.uint8)
+        if PIL_AVAILABLE and self.font_path:
+            img = Image.new("RGB", (width, height), (0, 0, 0))
+            draw = ImageDraw.Draw(img)
+            if len(text) <= 2:
+                font_size = 200
+            else:
+                font_size = 64
+            font = self.get_font(font_size)
+            bbox = draw.textbbox((0, 0), text, font=font)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+            x = max(0, (width - tw) // 2)
+            y = max(0, (height - th) // 2)
+            draw.text((x, y), text, font=font, fill=(0, 255, 0))
+            if subtext:
+                small_font = self.get_font(28)
+                draw.text((10, height - 40), subtext, font=small_font, fill=(200, 200, 200))
+            return np.array(img)[:, :, ::-1]
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        if len(text) <= 2:
+            font_scale = 6.0
+            thickness = 12
+        else:
+            font_scale = 2.0
+            thickness = 4
+        (tw, th), _ = cv2.getTextSize(text, font, font_scale, thickness)
+        x = max(0, (width - tw) // 2)
+        y = max(th + 10, (height + th) // 2)
+        cv2.putText(image, text, (x, y), font, font_scale, (0, 255, 0), thickness, cv2.LINE_AA)
+        if subtext:
+            cv2.putText(image, subtext, (10, height - 20), font, 0.8, (200, 200, 200), 2, cv2.LINE_AA)
+        return image
+
+    def run_loop(self):
+        if not self.prepare():
+            return False
+        print("listening... press q to quit")
+        try:
+            while True:
+                with self.state_lock:
+                    partial = self.latest_partial
+                    level = self.latest_level
+                    last_command = self.last_command
+                    last_command_ts = self.last_command_ts
+                now = time.time()
+                if last_command and (now - last_command_ts) <= self.hold_seconds:
+                    display_text = last_command
+                elif partial:
+                    display_text = partial
+                else:
+                    display_text = "Listening"
+                cv2.imshow(self.window_title, self.render(display_text, subtext=f"Audio level: {level}"))
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
+                try:
+                    if cv2.getWindowProperty(self.window_title, cv2.WND_PROP_VISIBLE) < 1:
+                        break
+                except Exception:
+                    pass
+        finally:
+            cv2.destroyAllWindows()
+        return True
 
 class AudioAnalyzer:
     def __init__(self, model_path, sample_rate, on_result=None, on_partial=None):
@@ -474,17 +692,40 @@ class AudioAnalyzer:
         return True
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("用法: python3 bluetooth_receiver.py <MAC地址> [端口]")
-        print("示例: python3 bluetooth_receiver.py AC:86:D1:54:A4:A9 5")
-        sys.exit(1)
-    
-    address = sys.argv[1]
-    port = int(sys.argv[2]) if len(sys.argv) > 2 else None
-    
-    receiver = BluetoothClassicReceiver()
-    if not receiver.enable_analysis:
-        print("未找到模型路径，音频识别已关闭。请设置 MODEL_PATH 或 VOSK_MODEL_PATH。")
+    parser = argparse.ArgumentParser(description="经典蓝牙 IMU+音频 数据接收器")
+    parser.add_argument("address", help="设备 MAC 地址")
+    parser.add_argument("port", nargs="?", type=int, help="RFCOMM 端口 (可选)")
+    parser.add_argument("--model-path", default=resolve_default_model_path(), help="Vosk 模型路径")
+    parser.add_argument("--no-analyze", action="store_true", help="禁用音频分析")
+    parser.add_argument("--ui", dest="ui", action="store_true", help="启用实时识别窗口")
+    parser.add_argument("--no-ui", dest="ui", action="store_false", help="禁用实时识别窗口")
+    parser.set_defaults(ui=False)
+    args = parser.parse_args()
+
+    enable_analysis = not args.no_analyze and args.model_path is not None
+    if not args.no_analyze and args.model_path is None:
+        print("未找到模型路径，音频分析已关闭。可通过 --model-path 或 VOSK_MODEL_PATH 指定模型。")
+
+    display = DisplayManager() if args.ui else None
+    if display and not display.prepare():
+        display = None
+
+    receiver = BluetoothClassicReceiver(
+        enable_analysis=enable_analysis,
+        model_path=args.model_path,
+        display=display,
+    )
+
+    if display:
+        connect_thread = threading.Thread(
+            target=receiver.connect,
+            args=(args.address, args.port),
+            daemon=True
+        )
+        connect_thread.start()
+        try:
+            display.run_loop()
+        finally:
+            receiver.stop()
     else:
-        print(f"使用模型路径: {receiver.model_path}")
-    receiver.connect(address, port)
+        receiver.connect(args.address, args.port)
